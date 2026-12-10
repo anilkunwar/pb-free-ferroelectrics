@@ -1,0 +1,9 @@
+TITLE-ABS-KEY (
+( "lead-free" OR "lead free" OR "Pb-free" OR "Pb free" OR "BaTiO3" OR "BTO" OR "KNN" OR "BiFeO3" OR "BFO" OR "BNT" )
+AND
+( "ferroelectric" OR "relaxor" OR "antiferroelectric" OR "anti-ferroelectric" )
+AND
+( "energy storage" OR "energy density" OR "recoverable energy" OR "breakdown strength" OR "dielectric capacitor" )
+AND
+( "discover" OR "design" OR "optimization" OR "phase-field" OR "first-principles" OR "DFT" OR "machine learning" OR "deep learning" OR "artificial intelligence" OR "high-throughput" OR "composition" OR "doping" OR "solid solution" )
+)
