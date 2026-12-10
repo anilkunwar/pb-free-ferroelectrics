@@ -1,0 +1,31 @@
+TITLE-ABS-KEY (
+(
+"machine learning" OR "deep learning" OR "artificial intelligence"
+OR "neural network" OR "graph neural network" OR "convolutional neural network"
+OR "generative model" OR "variational autoencoder" OR "diffusion model"
+OR "flow-based model" OR "inverse design" OR "inverse problem"
+OR "active learning" OR "Bayesian optimization" OR "Gaussian process"
+OR "reinforcement learning" OR "materials informatics"
+OR "data-driven" OR "high-throughput" OR "materials knowledge graph"
+OR "physics-informed neural network" OR "physics-informed machine learning"
+OR "neural operator" OR "Fourier neural operator" OR "DeepONet"
+OR "phase-field" OR "Landau-Ginzburg-Devonshire" OR "LGD"
+OR "surrogate model" OR "multi-fidelity" OR "Pareto optimization"
+OR "self-driving lab" OR "autonomous experiment"
+)
+AND
+( "lead-free" OR "Pb-free" OR "leadfree" )
+AND
+( ferroelectric* OR piezoelectric* OR "relaxor" )
+AND
+(
+"potassium sodium niobate" OR "(K,Na)NbO3" OR "K0.5Na0.5NbO3"
+OR "sodium bismuth titanate" OR "bismuth sodium titanate"
+OR "(Bi,Na)TiO3" OR "Na0.5Bi0.5TiO3"
+OR "barium titanate" OR "BaTiO3"
+OR "morphotropic phase boundary" OR "MPB"
+OR "polymorphic phase transition" OR "PPT"
+OR "Curie temperature" OR "piezoelectric coefficient" OR "d33"
+OR "doping" OR "defect chemistry" OR "sintering"
+)
+)
