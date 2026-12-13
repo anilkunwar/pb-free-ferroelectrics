@@ -458,7 +458,7 @@ def render_metrics_dashboard(metrics: RunMetricsLogger) -> None:
         st.code(PerformanceMonitor.get_report() or "No timing data.", language="text")
 
     st.markdown("### 📥 Save log")
-    if st.button("💾 Write metrics log to disk"):
+    if st.button("💾 Write metrics log to disk", key="auto_button_L461"):
         path = metrics.save_log()
         st.success(f"Log saved to `{path}`")
     json_str = json.dumps(
@@ -2038,6 +2038,274 @@ def ensure_ontology_populated() -> "FerroelectricOntology":
     if not has_property:
         st.session_state.ontology = FerroelectricOntology()
     return st.session_state.ontology
+
+
+# ============================================================================
+# CSV ONTOLOGY REFINEMENT PIPELINE
+# ----------------------------------------------------------------------------
+# Reads a Phase-Field Metadata CSV (pfm-metadatabase.csv) and dynamically
+# injects new concepts, hierarchies, and relationships into the
+# FerroelectricOntology instance at runtime.
+#
+# Expected CSV columns (missing columns are gracefully ignored):
+#   concept_name       -- canonical name of the concept
+#   concept_type       -- category (MATERIAL, PROPERTY, PHENOMENON, PARAMETER, ...)
+#   definition         -- brief scientific definition
+#   synonyms           -- semicolon-separated aliases
+#   hypernyms          -- semicolon-separated parent concepts
+#   hyponyms           -- semicolon-separated child concepts
+#   target_concept     -- target node for a causal relationship
+#   relationship_type  -- edge type (DRIVES, BOUNDS, CAUSES, etc.)
+#   confidence         -- edge weight (0.0 to 1.0)
+# ============================================================================
+
+# Optional column mapping for non-standard CSV headers
+_CSV_COLUMN_MAP: Dict[str, str] = {
+    "Node": "concept_name",
+    "Type": "concept_type",
+    "Description": "definition",
+    "Aliases": "synonyms",
+    "Parent": "hypernyms",
+    "Child": "hyponyms",
+    "Target": "target_concept",
+    "Edge_Type": "relationship_type",
+    "Weight": "confidence",
+}
+
+
+def refine_ontology_from_csv(ontology: "FerroelectricOntology",
+                             csv_path: str) -> Dict[str, int]:
+    """Read a PFM metadata CSV and inject concepts/relationships into the ontology.
+
+    This function is memory-safe (uses tempfile), idempotent (updates existing
+    concepts rather than duplicating), and NLP-ready (rebuilds the synonym
+    index after injection so new terms are immediately resolvable by the
+    AdvancedConceptResolver and FallbackAnalyzer).
+
+    Parameters
+    ----------
+    ontology : FerroelectricOntology
+        The ontology instance to refine (usually from ``st.session_state``).
+    csv_path : str
+        Path to the CSV file (or a temporary path created from an uploader).
+
+    Returns
+    -------
+    dict
+        Statistics: ``{"concepts_added": int, "relationships_added": int,
+        "skipped": int}``.
+    """
+    import tempfile
+    import os
+
+    df = pd.read_csv(csv_path)
+
+    # --- Normalise column names if the CSV uses non-standard headers ---
+    df = df.rename(columns={
+        k: v for k, v in _CSV_COLUMN_MAP.items() if k in df.columns
+    })
+
+    stats: Dict[str, int] = {
+        "concepts_added": 0,
+        "relationships_added": 0,
+        "skipped": 0,
+    }
+
+    for _, row in df.iterrows():
+        cname = str(row.get("concept_name", "")).strip()
+        if not cname or cname.lower() == "nan":
+            stats["skipped"] += 1
+            continue
+
+        # 1. Parse concept type
+        ctype_str = str(row.get("concept_type", "general")).upper().replace(" ", "_")
+        try:
+            ctype = ConceptType[ctype_str]
+        except KeyError:
+            ctype = ConceptType.GENERAL
+
+        # 2. Parse definition
+        definition = str(row.get("definition", "")).strip()
+        if definition.lower() == "nan":
+            definition = ""
+
+        # 3. Parse synonyms (semicolon-separated)
+        synonyms_raw = str(row.get("synonyms", ""))
+        synonyms = set(
+            s.strip().lower()
+            for s in synonyms_raw.split(";")
+            if s.strip() and s.strip().lower() != "nan"
+        )
+
+        # 4. Add or update concept
+        if cname not in ontology.concepts:
+            new_node = ConceptNode(
+                canonical_name=cname,
+                concept_type=ctype,
+                synonyms=synonyms,
+                definition=definition,
+            )
+            ontology.concepts[cname] = new_node
+            stats["concepts_added"] += 1
+        else:
+            # Update existing concept in-place
+            existing = ontology.concepts[cname]
+            existing.synonyms.update(synonyms)
+            if definition:
+                existing.definition = definition
+
+        # 5. Register synonyms in the NLP lookup index
+        ontology.synonym_to_canonical[cname.lower()] = cname
+        for syn in synonyms:
+            ontology.synonym_to_canonical[syn] = cname
+
+        # 6. Handle hierarchy (hypernyms / hyponyms)
+        for hierarchy_key in ("hypernyms", "hyponyms"):
+            raw_data = str(row.get(hierarchy_key, ""))
+            if raw_data and raw_data.lower() != "nan":
+                items = set(
+                    h.strip()
+                    for h in raw_data.split(";")
+                    if h.strip() and h.strip().lower() != "nan"
+                )
+                if cname in ontology.concepts:
+                    node = ontology.concepts[cname]
+                    # Ensure the attribute exists as a set
+                    current = getattr(node, hierarchy_key, None)
+                    if current is None:
+                        setattr(node, hierarchy_key, items)
+                    else:
+                        current.update(items)
+
+        # 7. Handle relationships (edges)
+        target = str(row.get("target_concept", "")).strip()
+        rel_type_str = (
+            str(row.get("relationship_type", ""))
+            .strip()
+            .upper()
+            .replace(" ", "_")
+        )
+        try:
+            conf = float(row.get("confidence", 1.0))
+        except (ValueError, TypeError):
+            conf = 1.0
+
+        if (target and target.lower() != "nan"
+                and rel_type_str and rel_type_str.lower() != "nan"):
+            try:
+                rel_type = RelationshipType[rel_type_str]
+            except KeyError:
+                rel_type = RelationshipType.INFLUENCES
+
+            # Avoid exact-duplicate edges
+            is_dup = any(
+                r.source == cname and r.target == target and r.rel_type == rel_type
+                for r in ontology.relationships
+            )
+            if not is_dup:
+                rel = Relationship(
+                    source=cname,
+                    target=target,
+                    rel_type=rel_type,
+                    confidence=conf,
+                    evidence="pfm-metadatabase.csv",
+                )
+                ontology.relationships.append(rel)
+                stats["relationships_added"] += 1
+
+    # 8. Rebuild the synonym index so new terms are immediately resolvable
+    if hasattr(ontology, "_build_synonym_index"):
+        ontology._build_synonym_index()
+
+    return stats
+
+
+def render_csv_ontology_uploader():
+    """Render the CSV ontology-refinement uploader in the Streamlit sidebar.
+
+    Allows researchers to dynamically expand the ferroelectric knowledge graph
+    by uploading a ``pfm-metadatabase.csv`` file.  The file is parsed by
+    ``refine_ontology_from_csv`` and concepts/relationships are injected into
+    the live ontology in ``st.session_state``.
+
+    A per-filename session flag prevents duplicate injection on Streamlit
+    reruns (e.g. when the user moves a slider).
+    """
+    st.sidebar.markdown("---")
+    st.sidebar.header("Ontology Refinement")
+    st.sidebar.caption(
+        "Upload a CSV to dynamically expand the Ferroelectric Knowledge Graph."
+    )
+
+    uploaded_csv = st.sidebar.file_uploader(
+        "PFM Metadata CSV",
+        type=["csv"],
+        help=(
+            "Expected columns: concept_name, concept_type, definition, "
+            "synonyms, hypernyms, hyponyms, target_concept, "
+            "relationship_type, confidence.  "
+            "Non-standard headers are auto-mapped (Node->concept_name, etc.)."
+        ),
+     key="auto_file_uploader_L2240")
+
+    if uploaded_csv is not None:
+        flag_key = "csv_loaded_" + uploaded_csv.name
+        if not st.session_state.get(flag_key, False):
+            import tempfile
+            import os
+
+            with tempfile.NamedTemporaryFile(
+                delete=False, suffix=".csv"
+            ) as tmp_file:
+                tmp_file.write(uploaded_csv.getvalue())
+                tmp_path = tmp_file.name
+
+            try:
+                with st.spinner("Injecting metadata into ontology..."):
+                    ontology = ensure_ontology_populated()
+                    stats = refine_ontology_from_csv(ontology, tmp_path)
+
+                st.sidebar.success(
+                    f"Added {stats['concepts_added']} concepts & "
+                    f"{stats['relationships_added']} edges "
+                    f"({stats['skipped']} skipped)."
+                )
+
+                # Mark as loaded to prevent re-injection on rerun
+                st.session_state[flag_key] = True
+
+                # Force a refresh of the embedding-based resolver if it exists
+                resolver = st.session_state.get("resolver")
+                if resolver is not None and hasattr(
+                    resolver, "_precompute_ontology_embeddings"
+                ):
+                    with st.spinner("Rebuilding embedding index..."):
+                        resolver._precompute_ontology_embeddings()
+
+            except Exception as e:
+                st.sidebar.error(f"CSV injection failed: {e}")
+                with st.sidebar.expander("Traceback"):
+                    st.code(traceback.format_exc())
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        else:
+            st.sidebar.info(
+                f"'{uploaded_csv.name}' already loaded "
+                f"({len(st.session_state.ontology.concepts)} concepts, "
+                f"{len(st.session_state.ontology.relationships)} edges)."
+            )
+
+    # Also provide a "Download template" button
+    st.sidebar.download_button(
+        label="Download CSV template",
+        data=b"concept_name,concept_type,definition,synonyms,hypernyms,hyponyms,target_concept,relationship_type,confidence\n"
+             b"ergodic_relaxor,PHENOMENON,\"A relaxor state with dynamic PNRs\",\"ergodic; ergodic state\",relaxor_behavior,,slim_pe_loop,DRIVES,0.90\n",
+        file_name="pfm-metadatabase_template.csv",
+        mime="text/csv",
+    )
 
 
 # ============================================================================
@@ -6267,7 +6535,7 @@ def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: Ferroelect
             on_click=_reset_mt_chart_defaults,
         )
 
-    if st.button("⚡ Run LatentMoE Inference on Path", type="primary"):
+    if st.button("⚡ Run LatentMoE Inference on Path", type="primary", key="auto_button_L6538"):
         if not selected_src or not selected_tgt:
             st.warning("Please select both source and target.")
         elif selected_src == selected_tgt:
@@ -6379,7 +6647,7 @@ def render_microtransformer_kg_rag_tab(analysis_data: Dict, ontology: Ferroelect
 
         # --- Sankey / Chord ---
         st.markdown("#### 🌊 Token-to-Expert Routing Flow")
-        chart_type = st.radio("Flow chart type:", ["Sankey", "Chord"], index=0, horizontal=True)
+        chart_type = st.radio("Flow chart type:", ["Sankey", "Chord"], index=0, horizontal=True, key="auto_radio_L6650")
 
         if chart_type == "Sankey":
             sanky_tokens = [f"Token: {t}" for t in token_labels]
@@ -6735,16 +7003,16 @@ def render_batch_processing_controls() -> None:
         if st.button(
             "▶️ Next batch", width="stretch",
             disabled=bool(bs and bs.get("done")),
-        ):
+         key="auto_button_L7003"):
             st.session_state["batch_trigger"] = "next"
     with col_all:
         if st.button(
             "⏩ All remaining", width="stretch",
             disabled=bool(bs and bs.get("done")),
-        ):
+         key="auto_button_L7009"):
             st.session_state["batch_trigger"] = "all"
     if bs:
-        if st.button("🗑️ Reset batch state", width="stretch"):
+        if st.button("🗑️ Reset batch state", width="stretch", key="auto_button_L7015"):
             reset_batch_state(clear_analysis=True)
             st.success("Batch state cleared!")
             st.rerun()
@@ -11073,7 +11341,7 @@ def render_ferroelectric_compositions_physics_tab(theme: Optional[Dict[str, Any]
             "them into the similarity matrices so a better VLM produces "
             "measurably different scores."
         ),
-    )
+     key="auto_checkbox_L11333")
     if use_vlm:
         # v6.3.9: Build the physics dict via `merge_vlm_with_defaults`,
         # which overlays VLM observations on top of the hardcoded
@@ -12152,6 +12420,7 @@ def render_numerical_model_physics_qa(theme: Optional[Dict[str, Any]] = None) ->
         "Select Model for Physics Q&A:",
         options=list(model_options.keys()),
         index=0,
+        key="moe_model_select",  # ✅ ADDED to prevent DuplicateWidgetID
     )
     backend, model_tag = model_options[selected_display]
 
@@ -13227,20 +13496,20 @@ def render_comprehensive_qa_tab(theme: Optional[Dict[str, Any]] = None) -> None:
         use_physics = st.checkbox(
             "✅ Numerical Models Physics (A–F)", value=True,
             help="Hardcoded PFM results (Length, Area, Stress)."
-        )
+        , key="auto_checkbox_L13496")
         use_qdwa = st.checkbox(
             "✅ QDWA Weight Allocation", value=False,
             help="Category focus weights (Mechanics vs Geometry)."
-        )
+        , key="auto_checkbox_L13500")
     with col2:
         use_graph = st.checkbox(
             "✅ Concept Graph & Ontology", value=False,
             help="Causal chains and concept priorities."
-        )
+        , key="auto_checkbox_L13505")
         use_vlm = st.checkbox(
             "✅ VLM / Raw Data (Images/Text)", value=False,
             help="Includes LaTeX context and VLM figure descriptions."
-        )
+        , key="auto_checkbox_L13509")
 
     # --- 2. Query Input ---
     st.subheader("2. User Query")
@@ -14250,7 +14519,7 @@ def render_qdwa_tab(qdwa: QDWAWeightAllocator, query: str, metrics: RunMetricsLo
     chart_options = ["📊 Bar Chart", "🍩 Donut Chart", "🕸️ Radar / Spider",
                      "🔄 Sankey Flow (Simple)", "🌊 Two-Way Sankey (Terms→Cats)",
                      "🎛️ Chord (Radial)", "🔥 Heatmap", "📈 All Charts (Gallery)"]
-    chosen = st.selectbox("Select visualization", chart_options, index=0)
+    chosen = st.selectbox("Select visualization", chart_options, index=0, key="qdwa_chart_select")  # ✅ ADDED to prevent DuplicateWidgetID
     metrics.start_step(f"QDWA chart: {chosen}")
 
     # Use panel's returned colormap, never the raw widget-backed key.
@@ -14928,11 +15197,11 @@ def render_llm_qa_tab(analysis_data: Dict, ontology: Any):
 
     col1, col2 = st.columns([3, 1])
     with col1:
-        query = st.text_input("Enter your research question:", placeholder="e.g., How does the solid-liquid ratio in central layer geometry affect domain length and von Mises stress?")
+        query = st.text_input("Enter your research question:", placeholder="e.g., How does the solid-liquid ratio in central layer geometry affect domain length and von Mises stress?", key="auto_text_input_L15200")
     with col2:
-        mode = st.selectbox("Engine", ["auto", "openai", "local", "fallback"], index=0)
+        mode = st.selectbox("Engine", ["auto", "openai", "local", "fallback"], index=0, key="llm_qa_engine_select")  # ✅ ADDED to prevent DuplicateWidgetID
 
-    if st.button("🔍 Analyze & Answer", type="primary"):
+    if st.button("🔍 Analyze & Answer", type="primary", key="auto_button_L15204"):
         if not query.strip():
             st.warning("Please enter a query.")
             return
@@ -15099,15 +15368,69 @@ class QueryDrivenVisualizer:
 # ============================================================================
 # SIDEBAR RENDERING
 # ============================================================================
+# Module-level guards: reset on every Streamlit script rerun so the guarded
+# functions can execute at most once per script run, even if main() is called
+# multiple times (e.g. by a wrapper like fe_main that also calls main(), or
+# when multiple `if __name__ == "__main__":` blocks are present).
+#
+# _SIDEBAR_RENDERED  -> guards render_sidebar()
+# _MAIN_RENDERED     -> guards main() itself, so ALL keyed widgets inside
+#                       main() (data_loading_source_files, data_loading_text_columns,
+#                       buttons, tab widgets, etc.) register exactly once per run.
+#                       This is the direct analog of the sidebar guard and is the
+#                       fix for the "duplicate-widget-key" StreamlitAPIException.
+_SIDEBAR_RENDERED = False
+_MAIN_RENDERED = False
+
+# Unique widget keys for the sidebar (application-specific to avoid collisions
+# with any stale duplicates from earlier patch rounds).
+_SB_THEME_KEY            = "ferroelectric_v63_sidebar_theme"
+_SB_VIZ_BACKEND_KEY      = "ferroelectric_v63_sidebar_viz_backend"
+_SB_EDGE_LABEL_MODE_KEY  = "ferroelectric_v63_sidebar_edge_label_mode"
+_SB_CMAP_NAME_KEY        = "ferroelectric_v63_sidebar_cmap_name"
+_SB_PHYSICS_PRESET_KEY   = "ferroelectric_v63_sidebar_physics_preset"
+_SB_ALPHA_LEVEL_KEY      = "ferroelectric_v63_sidebar_alpha_level"
+_SB_NODE_LABEL_POS_KEY   = "ferroelectric_v63_sidebar_node_label_position"
+_SB_NODE_FONT_FACE_KEY   = "ferroelectric_v63_sidebar_node_font_face"
+_SB_EDGE_LABEL_POS_KEY   = "ferroelectric_v63_sidebar_edge_label_position"
+
 def render_sidebar() -> None:
+    global _SIDEBAR_RENDERED
+    if _SIDEBAR_RENDERED:
+        return
+    _SIDEBAR_RENDERED = True
+
     with st.sidebar:
         st.header("⚙️ Configuration v6.1 + QDWA")
+
+        # Pre-initialize all sidebar widget keys BEFORE any widget is created.
+        # This is the canonical Streamlit pattern and avoids edge cases where
+        # the widget key is read before the widget has been instantiated.
+        _SB_DEFAULTS = {
+            _SB_THEME_KEY:           list(THEME_PRESETS.keys())[0],
+            _SB_VIZ_BACKEND_KEY:     "PyVis (Interactive)",
+            _SB_EDGE_LABEL_MODE_KEY: "hover",
+            _SB_CMAP_NAME_KEY:       list(SUPPORTED_COLORMAPS.keys())[0],
+            _SB_PHYSICS_PRESET_KEY:  list(PHYSICS_PRESETS.keys())[0],
+            _SB_ALPHA_LEVEL_KEY:     0.05,
+            _SB_NODE_LABEL_POS_KEY:  "center",
+            _SB_NODE_FONT_FACE_KEY:  "Inter, Segoe UI, Roboto, sans-serif",
+            _SB_EDGE_LABEL_POS_KEY:  "middle",
+        }
+        for _k, _v in _SB_DEFAULTS.items():
+            if _k not in st.session_state:
+                st.session_state[_k] = _v
+
         st.subheader("🎨 Theme")
-        st.session_state['theme'] = st.selectbox(
+        def _sync_theme():
+            st.session_state['theme'] = st.session_state[_SB_THEME_KEY]
+        st.selectbox(
             "Color theme:",
             options=list(THEME_PRESETS.keys()),
-            index=0,
+            key=_SB_THEME_KEY,
+            on_change=_sync_theme,
         )
+        st.session_state['theme'] = st.session_state[_SB_THEME_KEY]
         theme = THEME_PRESETS[st.session_state['theme']]
         st.subheader("🔌 Domain Switching Focus Areas")
         st.markdown(r"- **Microstructure:** GB fraction, layering, stripes, central layers, domain size")
@@ -15118,74 +15441,91 @@ def render_sidebar() -> None:
         st.session_state['use_ontology'] = st.checkbox(
             "Use ontology-based resolution", value=True,
             help="Maps synonyms like 'eta', 'phi', 'BNT-BT' to canonical concepts",
-        )
+         key="auto_checkbox_L15432")
         st.session_state['use_embedding_resolution'] = st.checkbox(
             "Use embedding-based semantic equivalence", value=True,
             help="Detects semantic similarity >0.85 even for unseen variants",
-        )
+         key="auto_checkbox_L15436")
         st.session_state['use_relationship_extraction'] = st.checkbox(
             "Extract cause-effect relationships", value=True,
             help="Identifies causal links between domain-growth parameters and output metrics",
-        )
+         key="auto_checkbox_L15440")
         st.session_state['use_inference'] = st.checkbox(
             "Enable reasoning-based edge inference", value=True,
             help="Infers method→property chains even when not co-occurring",
-        )
+         key="auto_checkbox_L15444")
         st.session_state['context_window'] = st.slider(
             "Context window (chars)", 20, 200, 50,
             help="Window size for context-based disambiguation",
-        )
+         key="auto_slider_L15448")
         st.subheader("📊 Visualization")
-        st.session_state['viz_backend'] = st.selectbox(
+        def _sync_viz_backend():
+            st.session_state['viz_backend'] = st.session_state[_SB_VIZ_BACKEND_KEY]
+        st.selectbox(
             "Engine:",
             ["PyVis (Interactive)", "Plotly 2D", "Plotly 3D", "Text Summary"],
-            index=0,
+            key=_SB_VIZ_BACKEND_KEY,
+            on_change=_sync_viz_backend,
         )
+        st.session_state['viz_backend'] = st.session_state[_SB_VIZ_BACKEND_KEY]
         st.session_state['show_edge_weights'] = st.toggle(
             "Show edge weights", value=False,
             help="Display numerical weight labels on graph edges.",
         )
-        st.session_state['edge_label_mode'] = st.selectbox(
+        def _sync_edge_label_mode():
+            st.session_state['edge_label_mode'] = st.session_state[_SB_EDGE_LABEL_MODE_KEY]
+        st.selectbox(
             "Edge label mode:", ["hover", "threshold", "all"], index=0,
             help="hover=tooltip only, threshold=top 20% edges, all=all edges",
+            key=_SB_EDGE_LABEL_MODE_KEY,
+            on_change=_sync_edge_label_mode,
         )
-        st.session_state['cmap_name'] = st.selectbox(
+        st.session_state['edge_label_mode'] = st.session_state[_SB_EDGE_LABEL_MODE_KEY]
+        def _sync_cmap_name():
+            st.session_state['cmap_name'] = st.session_state[_SB_CMAP_NAME_KEY]
+        st.selectbox(
             "Colormap:",
             options=list(SUPPORTED_COLORMAPS.keys()),
-            index=0,
+            key=_SB_CMAP_NAME_KEY,
+            on_change=_sync_cmap_name,
         )
+        st.session_state['cmap_name'] = st.session_state[_SB_CMAP_NAME_KEY]
         st.subheader("⚡ Physics & Layout")
-        st.session_state['physics_preset'] = st.selectbox(
+        def _sync_physics_preset():
+            st.session_state['physics_preset'] = st.session_state[_SB_PHYSICS_PRESET_KEY]
+        st.selectbox(
             "Physics preset:",
             options=list(PHYSICS_PRESETS.keys()),
-            index=0,
+            key=_SB_PHYSICS_PRESET_KEY,
+            on_change=_sync_physics_preset,
         )
+        st.session_state['physics_preset'] = st.session_state[_SB_PHYSICS_PRESET_KEY]
         preset = PHYSICS_PRESETS[st.session_state['physics_preset']]
         st.session_state['physics_enabled'] = st.checkbox(
             "Enable physics", value=(preset["gravity"] != 0),
-        )
+         key="auto_checkbox_L15495")
         with st.expander("Advanced Physics Overrides"):
             st.session_state['adv_damping'] = st.slider(
                 "Damping", 0.05, 0.95, preset["damping"], step=0.05,
-            )
+             key="auto_slider_L15499")
             st.session_state['adv_gravity'] = st.slider(
                 "Repulsion", -8000, -500, preset["gravity"], step=100,
-            )
+             key="auto_slider_L15502")
             st.session_state['adv_spring_length'] = st.slider(
                 "Spring length", 40, 300, preset["spring_length"], step=10,
-            )
+             key="auto_slider_L15505")
             st.session_state['adv_spring_strength'] = st.slider(
                 "Spring strength", 0.01, 0.20,
                 preset["spring_strength"], step=0.01,
-            )
+             key="auto_slider_L15508")
             st.session_state['adv_central_gravity'] = st.slider(
                 "Central gravity", 0.0, 0.5,
                 preset["central_gravity"], step=0.05,
-            )
+             key="auto_slider_L15512")
             st.session_state['adv_stabilization'] = st.slider(
                 "Stabilization iter", 0, 5000,
                 preset["stabilization"], step=250,
-            )
+             key="auto_slider_L15516")
         base_preset = PHYSICS_PRESETS[
             st.session_state['physics_preset']
         ].copy()
@@ -15231,22 +15571,22 @@ def render_sidebar() -> None:
         st.subheader("🔧 Graph Parameters")
         st.session_state['min_freq'] = st.slider(
             "Min concept frequency", 1, 20, 1,
-        )
+         key="auto_slider_L15563")
         st.session_state['min_words'] = st.slider(
             "Min words per concept", 2, 5, 2,
-        )
+         key="auto_slider_L15566")
         st.session_state['sim_threshold'] = st.slider(
             "Semantic threshold", 0.6, 0.95, 0.85, step=0.05,
-        )
+         key="auto_slider_L15569")
         st.session_state['cooc_weight'] = st.slider(
             "Co-occurrence weight", 0.5, 1.0, 0.7, step=0.1,
-        )
+         key="auto_slider_L15572")
         st.session_state['sem_weight'] = st.slider(
             "Semantic weight", 0.0, 0.5, 0.2, step=0.1,
-        )
+         key="auto_slider_L15575")
         st.session_state['inf_weight'] = st.slider(
             "Inference weight", 0.0, 0.3, 0.1, step=0.05,
-        )
+         key="auto_slider_L15578")
 
         st.subheader("🔍 Query-Focused Graph Mode")
         st.checkbox("Build graph only for current query concepts", key="query_focused_build")
@@ -15266,10 +15606,15 @@ def render_sidebar() -> None:
         st.subheader("📈 Statistics")
         st.session_state['bootstrap_samples'] = st.slider(
             "Bootstrap samples", 100, 2000, 500, step=100,
-        )
-        st.session_state['alpha_level'] = st.selectbox(
+         key="auto_slider_L15598")
+        def _sync_alpha_level():
+            st.session_state['alpha_level'] = st.session_state[_SB_ALPHA_LEVEL_KEY]
+        st.selectbox(
             "Significance alpha", [0.01, 0.05, 0.10], index=1,
+            key=_SB_ALPHA_LEVEL_KEY,
+            on_change=_sync_alpha_level,
         )
+        st.session_state['alpha_level'] = st.session_state[_SB_ALPHA_LEVEL_KEY]
 
         st.markdown("---")
         st.subheader("🎨 Visualization Customization")
@@ -15280,17 +15625,23 @@ def render_sidebar() -> None:
                 "When enabled, clicking a node highlights connected nodes "
                 "with gold borders and overlays edge weights/relationship descriptions."
             ),
-        )
+         key="auto_checkbox_L15612")
         with st.expander("Node & Label Settings"):
             st.session_state['node_label_size'] = st.slider(
                 "Node label font size", 8, 24, 12, step=1,
-            )
-            st.session_state['node_label_position'] = st.selectbox(
+             key="auto_slider_L15621")
+            def _sync_node_label_position():
+                st.session_state['node_label_position'] = st.session_state[_SB_NODE_LABEL_POS_KEY]
+            st.selectbox(
                 "Node label position",
                 ["center", "top", "bottom", "left", "right"],
-                index=0,
+                key=_SB_NODE_LABEL_POS_KEY,
+                on_change=_sync_node_label_position,
             )
-            st.session_state['node_font_face'] = st.selectbox(
+            st.session_state['node_label_position'] = st.session_state[_SB_NODE_LABEL_POS_KEY]
+            def _sync_node_font_face():
+                st.session_state['node_font_face'] = st.session_state[_SB_NODE_FONT_FACE_KEY]
+            st.selectbox(
                 "Node font family",
                 [
                     "Inter, Segoe UI, Roboto, sans-serif",
@@ -15299,8 +15650,10 @@ def render_sidebar() -> None:
                     "Courier New, monospace",
                     "Times New Roman, serif",
                 ],
-                index=0,
+                key=_SB_NODE_FONT_FACE_KEY,
+                on_change=_sync_node_font_face,
             )
+            st.session_state['node_font_face'] = st.session_state[_SB_NODE_FONT_FACE_KEY]
             st.slider(
                 "Node legend font size", 8, 20, 13, step=1,
                 key="node_legend_font_size",
@@ -15308,18 +15661,18 @@ def render_sidebar() -> None:
         st.session_state['use_abbreviated_labels'] = st.checkbox(
             "Use short labels (N1, N2...) for long names",
             value=False,
-        )
+         key="auto_checkbox_L15652")
         if st.session_state['use_abbreviated_labels']:
             st.session_state['max_label_length'] = st.slider(
                 "Max label length before abbreviation",
                 min_value=2, max_value=50, value=15, step=1,
-            )
+             key="auto_slider_L15657")
         else:
             st.session_state['max_label_length'] = 15
         st.session_state['show_definitions'] = st.checkbox(
             "📖 Show concept definitions in tooltips",
             value=True,
-        )
+         key="auto_checkbox_L15663")
         st.slider(
             "Tooltip font size", 10, 20, 13, step=1,
             key="tooltip_font_size",
@@ -15327,15 +15680,19 @@ def render_sidebar() -> None:
         with st.expander("Edge Label Settings"):
             st.session_state['edge_label_size'] = st.slider(
                 "Edge label font size", 6, 18, 10, step=1,
-            )
+             key="auto_slider_L15672")
             st.session_state['edge_label_color'] = st.color_picker(
                 "Edge label color", value="#000000",
-            )
-            st.session_state['edge_label_position'] = st.selectbox(
+             key="auto_color_picker_L15675")
+            def _sync_edge_label_position():
+                st.session_state['edge_label_position'] = st.session_state[_SB_EDGE_LABEL_POS_KEY]
+            st.selectbox(
                 "Edge label position",
                 ["middle", "top", "bottom", "from", "to"],
-                index=0,
+                key=_SB_EDGE_LABEL_POS_KEY,
+                on_change=_sync_edge_label_position,
             )
+            st.session_state['edge_label_position'] = st.session_state[_SB_EDGE_LABEL_POS_KEY]
         edge_color_value = st.session_state.get('edge_label_color')
         if not edge_color_value or edge_color_value == '':
             edge_color_value = '#000000'
@@ -15558,18 +15915,18 @@ def render_sidebar() -> None:
 
         st.markdown("---")
         with st.expander("⚡ Performance Monitor"):
-            if st.button("Show Timing Report"):
+            if st.button("Show Timing Report", key="auto_button_L15909"):
                 report = PerformanceMonitor.get_report()
                 if report:
                     st.code(report, language="text")
                 else:
                     st.info("No timing data yet. Run analysis first.")
-            if st.button("Reset Timings"):
+            if st.button("Reset Timings", key="auto_button_L15915"):
                 PerformanceMonitor.reset()
                 st.success("Timing data reset!")
 
         st.markdown("---")
-        if st.button("🗑️ Clear Cache"):
+        if st.button("🗑️ Clear Cache", key="auto_button_L15920"):
             st.cache_resource.clear()
             st.cache_data.clear()
             gc.collect()
@@ -15594,11 +15951,37 @@ def render_sidebar() -> None:
         render_mutation_controls(expander)
         render_query_history()
 
+    # --- CSV Ontology Refinement Uploader ---
+    # Allows researchers to dynamically expand the knowledge graph by
+    # uploading a pfm-metadatabase.csv file.
+    render_csv_ontology_uploader()
+
 
 # ============================================================================
 # MAIN
 # ============================================================================
 def main() -> None:
+    # --- v6.3.6 FIX: duplicate-widget-key guard ---
+    # Streamlit raises StreamlitAPIException when two widgets with the same
+    # key are created in a single script run.  This happens here because the
+    # file contains two `if __name__ == "__main__":` blocks — one calls
+    # main() directly (line ~16571) and another calls fe_main() which in
+    # turn calls main() again (line ~17242).  The result is that every
+    # keyed widget inside main() (data_loading_source_files,
+    # data_loading_text_columns, buttons, tab widgets, ...) is registered
+    # twice and Streamlit rejects the second registration.
+    #
+    # The fix mirrors the existing _SIDEBAR_RENDERED pattern: a module-level
+    # flag that is reset to False on every Streamlit rerun (because
+    # module-level code re-executes top-to-bottom each run) but prevents the
+    # *second* call to main() within the same run from re-rendering any
+    # widgets.  The first call runs the full body; the second call returns
+    # immediately, leaving the already-rendered DOM untouched.
+    global _MAIN_RENDERED
+    if _MAIN_RENDERED:
+        return
+    _MAIN_RENDERED = True
+
     st.title("🔌 Pb-Free Ferroelectric Domain Switching & Energy Storage Concept Graph v6.3 + QDWA + Numerical Models")
     st.caption(
         "Multi-level reasoning concept graph for Pb-free ferroelectric domain switching | "
@@ -15673,7 +16056,7 @@ def main() -> None:
         return
     st.success(f"Loaded {len(successful_files)} file(s) | {len(df)} record(s)")
     file_names = [f[0] for f in successful_files]
-    selected_files = st.multiselect("Filter by source file", file_names, default=file_names)
+    selected_files = st.multiselect("Filter by source file", file_names, default=file_names, key="data_loading_source_files")
     if selected_files:
         df_filtered = df[df["_source_file"].isin(selected_files)].copy()
     else:
@@ -15694,7 +16077,7 @@ def main() -> None:
         "Select text columns for concept extraction:",
         options=text_cols,
         default=text_cols[:2] if len(text_cols) >= 2 else text_cols,
-    )
+     key="data_loading_text_columns")
     if not selected_text_cols:
         st.error("Please select at least one text column.")
         return
@@ -15703,7 +16086,7 @@ def main() -> None:
         "🚀 Build Concept Graph with Reasoning",
         type="primary",
         width="stretch",
-    )
+     key="auto_button_L16055")
 
     force_rebuild = st.session_state.pop("force_rebuild", False)
     should_build = build_clicked or force_rebuild
@@ -16116,7 +16499,7 @@ def main() -> None:
         # TAB 5: Export
         with tabs[5]:
             st.subheader("Export & Post-Processing")
-            if st.button("Generate Markdown Report"):
+            if st.button("Generate Markdown Report", key="auto_button_L16472"):
                 report = generate_analysis_report(nx_graph, valid_concepts, concept_abstract_map, top_scores, distill_df, st.session_state.get('burst_df'), st.session_state.get('drift_df'), st.session_state.get('genealogy_df'), st.session_state.get('bridge_df'), st.session_state.get('motifs'), val_metrics, df_filtered)
                 st.download_button("📄 Download Report", data=report.encode('utf-8'), file_name="domain_report.md", mime="text/markdown")
 
@@ -16802,12 +17185,12 @@ def render_ferroelectric_physics_demo_tab():
 
     with col1:
         st.markdown("### Parameters")
-        E_amp = st.slider("Applied Field (MV/m)", 1.0, 100.0, 5.0)
-        grid_size = st.selectbox("Grid Size", [16, 24, 32], index=1)
-        n_steps = st.slider("Steps per Cycle", 50, 300, 100)
+        E_amp = st.slider("Applied Field (MV/m)", 1.0, 100.0, 5.0, key="auto_slider_L17158")
+        grid_size = st.selectbox("Grid Size", [16, 24, 32], index=1, key="auto_selectbox_L17159")
+        n_steps = st.slider("Steps per Cycle", 50, 300, 100, key="auto_slider_L17160")
 
     with col2:
-        if st.button("Run Simulation", type="primary"):
+        if st.button("Run Simulation", type="primary", key="auto_button_L17163"):
             with st.spinner("Running TDGL simulation..."):
                 result = run_ferroelectric_demo(
                     grid_size=grid_size,
@@ -16855,19 +17238,13 @@ def render_ferroelectric_physics_demo_tab():
 # ============================================================================
 def fe_main():
     """Main entry point for the Pb-Free Ferroelectric Dashboard.
-
     This function wraps the battery code's main() but replaces the
     ferroelectric-specific tabs with ferroelectric equivalents.
     """
     init_widget_defaults()
-
     st.sidebar.title("Pb-Free Ferroelectric Dashboard")
     st.sidebar.markdown("---")
-
-    # The main app structure is inherited from the battery code's main()
-    # function above; the domain-specific content has been substituted
-    # throughout via the transformation script.
-
+    
     # Call the original main() which now operates on ferroelectric concepts
     try:
         main()
@@ -16878,8 +17255,10 @@ def fe_main():
 
     # Add the ferroelectric physics demo tab
     st.markdown("---")
-    render_feroelectric_physics_demo_tab()
+    render_ferroelectric_physics_demo_tab()  # ✅ FIXED TYPO (added 'r')
 
+# ✅ DEFINE THE FLAG HERE AT THE GLOBAL/MODULE LEVEL (Not inside fe_main)
+_STREAMLIT = True
 
 if __name__ == "__main__":
     if _STREAMLIT:
@@ -16888,4 +17267,4 @@ if __name__ == "__main__":
         print("=" * 60)
         print("Pb-Free Ferroelectric Solver -- Terminal Mode")
         print("=" * 60)
-        run_feroelectric_demo(verbose=True)
+        run_ferroelectric_demo(verbose=True)  # ✅ FIXED TYPO (added 'r')
